@@ -20,9 +20,8 @@ const SHADOW_BANNER_CSS = `
     display: block;
     margin: 8px 16px 12px 16px;
     font-family: 'Google Sans', 'Pretendard', Roboto, sans-serif;
-    z-index: 100;
-    position: relative;
-    contain: layout style;
+    position: static;
+    z-index: auto;
   }
   * { box-sizing: border-box; }
   .banner-content {

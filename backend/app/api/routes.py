@@ -1,11 +1,13 @@
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 import json
+import re
+import urllib.parse
 import httpx
 from datetime import datetime
 import asyncio
 from pydantic import BaseModel
-from typing import Optional
+from typing import Optional, Any
 
 from google import genai
 from google.genai import types
@@ -38,9 +40,151 @@ class URLRequest(BaseModel):
     target_brand: Optional[str] = None
     is_exact_match: Optional[bool] = False
     enable_deep_scan: Optional[bool] = False
+    # 링크 문맥 (비공식 APK/불법 다운로드 등 의미적 위험 탐지용)
+    link_text: Optional[str] = None
+    page_title: Optional[str] = None
+    page_url: Optional[str] = None
+    # 지연 로깅: True면 위험(<=40)만 즉시 저장하고, 나머지는 실제 툴팁 노출 시 commit
+    defer_log: Optional[bool] = False
+
+class CommitLogRequest(BaseModel):
+    action_type: str = "hover"
+    content: str
+    status: str
+    reason: str
+    raw_data: Optional[Any] = None
 
 class TextAnalyzeRequest(BaseModel):
     selected_text: str
+
+
+# --- 비공식·불법 다운로드 / APK / 크랙 위험 감지 및 점수 일관성 보정 ---
+OFFICIAL_APP_STORE_DOMAINS = (
+    "play.google.com",
+    "apps.apple.com",
+    "apps.microsoft.com",
+    "www.microsoft.com",
+    "www.minecraft.net",
+    "minecraft.net",
+    "store.steampowered.com",
+    "store.epicgames.com",
+    "www.nintendo.com",
+    "store.playstation.com",
+    "github.com",
+)
+
+THIRD_PARTY_APK_OR_FILE_HOSTS = (
+    "apkpure", "apkmirror", "uptodown", "softonic", "malavida", "happymod",
+    "mcpedl", "mcpdl", "modcombo", "an1.com", "apkcombo", "apkpure.net",
+    "apkdone", "liteapks", "moddroid", "oceanofgames", "fitgirl", "igg-games",
+    "mediafire.com", "mega.nz", "zippyshare", "rapidgator", "uploaded.net",
+    "1fichier.com", "anonfiles", "gofile.io",
+)
+
+HIGH_RISK_FILE_EXT_RE = re.compile(
+    r"\.(apk|xapk|apkm|exe|msi|bat|cmd|scr|vbs|ps1|jar|dmg|pkg)(\?|$|#|/)",
+    re.IGNORECASE,
+)
+
+HIGH_RISK_PIRACY_RE = re.compile(
+    r"(크랙|복돌|불법\s*다운|무료\s*다운|키젠|프리서버|토렌트|해킹\s*툴|핵\s*다운|치트\s*다운|"
+    r"crack(ed)?|keygen|warez|torrent|mod[\s\-_]*apk|apk[\s\-_]*mod|unlocked[\s\-_]*apk|"
+    r"free[\s\-_]*download[\s\-_]*(apk|adk|minecraft|game)|"
+    r"(apk|adk)[\s\-_]*(android|다운|download)|"
+    r"android[\s\-_]*(apk|adk|다운|download)|"
+    r"(minecraft|마크|마인크래프트).{0,35}(apk|adk|다운|download|무료|크랙|복돌|1\.\d+))",
+    re.IGNORECASE,
+)
+
+MEDIUM_RISK_DOWNLOAD_RE = re.compile(
+    r"(\bapk\b|\badk\b|다운로드|download|설치\s*파일|installer|setup\.exe|버전\s*다운)",
+    re.IGNORECASE,
+)
+
+
+def _detect_risky_download_signals(
+    url: str,
+    link_text: Optional[str] = None,
+    page_title: Optional[str] = None,
+) -> dict:
+    """
+    URL과 링크 주변 문맥(링크 텍스트, 페이지 제목)에서
+    비공식 APK/실행파일/불법 게임 다운로드/크랙 유도 위험을 탐지합니다.
+    """
+    parsed = urllib.parse.urlparse(url or "")
+    host = (parsed.hostname or "").lower()
+
+    # 공식 스토어 및 공식 배포처는 예외 처리
+    if any(host == d or host.endswith("." + d) for d in OFFICIAL_APP_STORE_DOMAINS):
+        return {"level": "none", "max_score": 100, "reasons": []}
+
+    decoded_url = urllib.parse.unquote(url or "")
+    combined_text = " ".join(filter(None, [decoded_url, link_text or "", page_title or ""]))
+    link_and_url = " ".join(filter(None, [decoded_url, link_text or ""]))
+
+    reasons = []
+    level = "none"
+    max_score = 100
+
+    # 1. 비공식 직접 실행/설치 파일 확장자 (.apk, .exe 등)
+    if HIGH_RISK_FILE_EXT_RE.search(decoded_url):
+        reasons.append("비공식 사이트의 실행/설치 파일(.apk/.exe 등) 직접 다운로드 링크")
+        level = "high"
+        max_score = min(max_score, 25)
+
+    # 2. 불법 다운로드 / 크랙 / 모드 APK / 비공식 게임 APK 패턴
+    if HIGH_RISK_PIRACY_RE.search(link_and_url) or (
+        HIGH_RISK_PIRACY_RE.search(combined_text) and MEDIUM_RISK_DOWNLOAD_RE.search(link_and_url)
+    ):
+        reasons.append("비공식·불법 게임/앱 다운로드(APK/크랙/모드 등) 유도 패턴 감지")
+        level = "high"
+        max_score = min(max_score, 30)
+
+    # 3. 제3자 비공식 APK·파일공유 사이트
+    if any(h in host for h in THIRD_PARTY_APK_OR_FILE_HOSTS):
+        reasons.append(f"비공식 제3자 앱/파일 배포 사이트({host})")
+        if level != "high":
+            if MEDIUM_RISK_DOWNLOAD_RE.search(combined_text):
+                level = "high"
+                max_score = min(max_score, 35)
+            else:
+                level = "medium"
+                max_score = min(max_score, 50)
+
+    return {"level": level, "max_score": max_score, "reasons": reasons}
+
+
+def _enforce_score_consistency(score: int, reason: str, risk_signal: dict) -> int:
+    """
+    LLM이 설명(reason)에는 '받지 마세요/위험/비공식'이라고 경고하면서
+    점수(safety_score)는 75~85점(안전)으로 주는 모순을 강제 보정합니다.
+    """
+    adjusted = max(0, min(100, int(score)))
+
+    # 1. 사전 탐지된 비공식/불법 다운로드 상한 적용
+    if risk_signal and risk_signal.get("max_score", 100) < adjusted:
+        adjusted = risk_signal["max_score"]
+
+    reason_text = (reason or "").strip()
+
+    # 2. 강한 금지/위험 경고 표현이 있는데 점수가 41점 이상이면 위험 구간(<=35)으로 보정
+    strong_warning_re = re.compile(
+        r"(받지\s*마|다운로드\s*하지\s*마|설치\s*하지\s*마|접속\s*하지\s*마|클릭\s*하지\s*마|이용\s*하지\s*마|"
+        r"들어가\s*지\s*마|피하\s*세요|절대\s*금지|불법|크랙|복돌|악성\s*코드|악성\s*앱|바이러스|랜섬웨어|"
+        r"피싱|사기\s*사이트|개인정보\s*탈취|해킹\s*위험)"
+    )
+    if strong_warning_re.search(reason_text) and adjusted > 35:
+        adjusted = 35
+
+    # 3. 주의/비공식 경고 표현이 있는데 점수가 71점 이상(안전)이면 주의 구간(<=55)으로 보정
+    caution_re = re.compile(
+        r"(비공식|주의\s*하세요|주의가\s*필요|조심\s*하세요|위험할\s*수|출처가\s*불분명|검증되지\s*않|"
+        r"공식\s*스토어|공식\s*사이트에서\s*받|보안\s*위험|신뢰하기\s*어렵)"
+    )
+    if caution_re.search(reason_text) and adjusted > 55:
+        adjusted = 55
+
+    return adjusted
 
 # --- Helper Functions for Zp ---
 async def get_domain_age_rdap(domain: str):
@@ -130,7 +274,7 @@ async def analyze_url(req: URLRequest):
                 yield json.dumps({"status": "error", "message": "Hover action requires a valid URL."}) + "\n"
                 return
                 
-            domain = req.url.split("//")[-1].split("/")[0]
+            domain = req.url.split("//")[-1].split("/")[0].lower()
 
             parts = domain.split('.')
             base_domain = domain
@@ -138,17 +282,33 @@ async def analyze_url(req: URLRequest):
                 base_domain = f"{parts[-2]}.{parts[-1]}"
             top_brands = ["apple.com", "naver.com", "google.com", "amazon.com", "github.com", "facebook.com", "netflix.com"]
 
+            # 사용자 생성 콘텐츠/파일공유 호스팅은 공식 홈페이지 자동 통과에서 제외
+            public_hosting_domains = [
+                "github.io", "vercel.app", "netlify.app", "pages.dev", "web.app",
+                "drive.google.com", "docs.google.com", "sites.google.com", "storage.googleapis.com",
+            ]
+            is_public_hosting = any(domain == ph or domain.endswith("." + ph) for ph in public_hosting_domains)
+
+            # 비공식·불법 다운로드 / APK / 크랙 위험 신호 사전 분석 (URL + 링크 텍스트 + 페이지 제목)
+            risk_signal = _detect_risky_download_signals(req.url, req.link_text, req.page_title)
+
             is_backend_exact_match = base_domain in top_brands
             brand_name = base_domain if is_backend_exact_match else req.target_brand
             
-            # public hosting domains check (skip whitelist auto-pass & force Tier 2 dynamic analysis)
-            public_hosting_domains = ["github.io", "vercel.app", "netlify.app"]
-            is_public_hosting = any(domain == ph or domain.endswith("." + ph) for ph in public_hosting_domains)
-            
-            if (is_backend_exact_match or (req.is_exact_match and req.target_brand)) and not is_public_hosting:
-                early_data = json.dumps({"safety_score": 100, "reason": f"[{brand_name}] 공식 홈페이지입니다. 안전하게 이용하세요. (로컬 검증 완료)"})
-                log_analysis("hover", req.url, "100", f"[{brand_name}] 공식 도메인 즉시 인증", raw_data=json.dumps({"reason": "exact_match"}, ensure_ascii=False))
-                yield json.dumps({"status": "success", "data": early_data}) + "\n"
+            if (
+                (is_backend_exact_match or (req.is_exact_match and req.target_brand))
+                and not is_public_hosting
+                and risk_signal["level"] == "none"
+            ):
+                early_data = {
+                    "url": req.url,
+                    "safety_score": 100,
+                    "reason": f"[{brand_name}] 공식 홈페이지입니다. 안전하게 이용하세요. (로컬 검증 완료)",
+                    "deferred_log": bool(req.defer_log),
+                }
+                if not req.defer_log:
+                    log_analysis("hover", req.url, "100", f"[{brand_name}] 공식 도메인 즉시 인증", raw_data=json.dumps({"reason": "exact_match"}, ensure_ascii=False))
+                yield json.dumps({"status": "success", "data": json.dumps(early_data, ensure_ascii=False)}) + "\n"
                 return
             
             cached = get_cached_analysis(req.url)
@@ -156,13 +316,24 @@ async def analyze_url(req: URLRequest):
                 status_val = str(cached["status"])
                 if not status_val.isdigit():
                     if "SAFE" in status_val: status_val = "100"
-                    elif "WARNING" in status_val: status_val = "40"
+                    elif "WARNING" in status_val: status_val = "50"
                     elif "DANGER" in status_val: status_val = "10"
                     else: status_val = "50"
-                
-                cache_data = {"safety_score": int(status_val), "reason": cached["reason"]}
-                yield json.dumps({"status": "success", "data": json.dumps(cache_data)}) + "\n"
-                return
+
+                cached_score = int(status_val)
+                cached_reason = cached["reason"]
+                adjusted_cached = _enforce_score_consistency(cached_score, cached_reason, risk_signal)
+
+                # 이전에 잘못 '안전'으로 캐시됐던 불법/비공식 다운로드 링크는 재분석하도록 캐시 우회
+                if not (risk_signal["level"] == "high" and cached_score > 40):
+                    cache_data = {
+                        "url": req.url,
+                        "safety_score": adjusted_cached,
+                        "reason": cached_reason,
+                        "deferred_log": False,  # 이미 캐시에 존재하므로 재저장 불필요
+                    }
+                    yield json.dumps({"status": "success", "data": json.dumps(cache_data, ensure_ascii=False)}) + "\n"
+                    return
             
             yield json.dumps({"progress": "바이러스토탈 및 도메인 정보 검색 중... 🔍"}) + "\n"
             
@@ -238,27 +409,48 @@ async def analyze_url(req: URLRequest):
             
             target_str = req.target_brand if req.target_brand else "없음"
             is_https = "사용 중 (안전함)" if str(req.url).startswith("https://") else "미사용 - HTTP 기반의 암호화되지 않은 취약한 연결 (개인정보 탈취 위험 높음!)"
+            link_text_str = (req.link_text or "").strip()[:160] or "(없음)"
+            page_title_str = (req.page_title or "").strip()[:160] or "(없음)"
+            risk_signal_str = (
+                f"위험 등급={risk_signal['level'].upper()} / 감지 사유: {', '.join(risk_signal['reasons'])}"
+                if risk_signal["reasons"]
+                else "특이 다운로드/불법 패턴 없음"
+            )
             vision_instruction = (
                 "\n[시각적 분석 지침] 첨부된 스크린샷은 대상 URL의 실제 화면입니다. 유명 브랜드 로고 사칭, 가짜 로그인 페이지, 시각적 위장 여부를 함께 판단하세요."
                 if screenshot_bytes else ""
             )
             
             prompt = f"""
-            당신은 보안 취약계층(어르신, 학생 등)을 돕는 친절한 화이트해커 전문가입니다.
-            '인증서 만료', 'XSS' 같은 어려운 기술 용어는 절대 쓰지 말고, 중학생도 이해할 수 있는 쉬운 비유와 일상어로 1~2문장으로 대답해야 합니다.
+            당신은 보안 취약계층(어르신, 초·중학생, 비전문가)을 보호하는 친절한 보안 전문가입니다.
+            '인증서 만료', 'XSS' 같은 어려운 기술 용어는 쓰지 말고, 중학생도 바로 이해할 수 있는 쉬운 일상어로 1~2문장으로 대답하세요.
             
-            대상 URL: {req.url}
+            [검사 대상]
+            - 대상 URL: {req.url}
+            - 사용자가 마우스를 올린 링크 문구: {link_text_str}
+            - 현재 보고 있는 페이지 제목: {page_title_str}
             
             [사전 분석 메타데이터]
-            - HTTPS 통신 보안 프로토콜 사용 여부: {is_https}
+            - HTTPS 사용 여부: {is_https}
             - Levenshtein 타이포스쿼팅 탐지: {req.is_spoofed} (사칭 타겟: {target_str})
             - 도메인 나이(RDAP): {domain_age}
             - VirusTotal 보안 DB 감지 여부: {vt_info}
+            - 비공식/불법 다운로드·APK·크랙 사전 탐지: {risk_signal_str}
             {deep_scan_info}{vision_instruction}
             
-            위 메타데이터와 시스템 컨텍스트를 파악하여, 이 사이트의 안전도 점수(0~100)를 평가하세요.
-            100점은 '공식 사이트이며 완전히 안전함'을 뜻하고, 0점은 '심각한 사기/피싱 환경'을 의미합니다.
-            만약 [정밀 분석] 결과에서 리다이렉션 변조, 악성 폼 렌더링, 특히 '히든 폼(has_hidden_form: true)'이 감지되었다면 사용자를 속이려는 악의적인 목적(투명 폼 등)이 매우 강하므로 점수를 0점 가까이 크게 낮추고, 이유에 투명/히든 폼의 위험성을 반드시 명시하세요.
+            [중요: 보안 취약계층 기준 안전도 점수(0~100) 판정 규칙]
+            기술적으로 HTTPS가 켜져 있거나 도메인이 오래되었더라도, 일반 사용자가 클릭했을 때 악성 앱·바이러스·사기에 노출될 가능성이 높으면 절대 '안전(71점 이상)'을 주면 안 됩니다!
+            - **0 ~ 40점 (위험 / 자동 차단 대상)**:
+              1) 피싱·사칭 사이트, 악성코드 유포, 투명/히든 폼(has_hidden_form: true) 감지
+              2) **비공식 경로의 게임/앱 불법 다운로드(마인크래프트 APK/ADK, 크랙, 모드, 복돌, 무료 다운, 출처 불명 .apk/.exe 설치파일)** — 공식 스토어(Google Play, App Store 등)가 아닌 곳에서 설치파일을 받게 하는 링크는 악성 앱 감염 위험이 매우 크므로 반드시 15~35점(위험)으로 평가하세요.
+            - **41 ~ 70점 (주의 요망)**:
+              출처가 불명확한 제3자 파일 공유·블로그 다운로드, 검증되지 않은 해외 다운로드 포털, 과도한 광고 유도 링크
+            - **71 ~ 100점 (안전함)**:
+              공식 홈페이지, 공식 앱 스토어, 신뢰할 수 있는 뉴스·백과사전·정상 웹페이지
+            
+            [점수-설명 일관성 필수 규칙]
+            설명(reason)에 "받지 마세요", "위험합니다", "비공식 사이트", "주의하세요" 같은 경고를 적으면서 점수를 71점 이상(안전)으로 주는 모순을 절대 만들지 마세요!
+            경고할 링크라면 점수 역시 반드시 40점 이하(위험) 또는 41~65점(주의)으로 일치시켜야 합니다.
             """
             
             client = get_genai_client()
@@ -277,15 +469,28 @@ async def analyze_url(req: URLRequest):
                 fallback_json_hint='{"safety_score": 0-100, "reason": "쉬운 한국어 1~2문장 설명"}',
             )
             res_data = parsed_url_res.model_dump()
+            # 점수-설명 모순 및 비공식/불법 다운로드 상한 강제 보정
+            final_score = _enforce_score_consistency(
+                res_data.get("safety_score", 50),
+                res_data.get("reason", ""),
+                risk_signal,
+            )
+            res_data["safety_score"] = final_score
             res_data["url"] = req.url
+            if risk_signal["reasons"]:
+                raw_data_dict["risky_download_signals"] = risk_signal
             res_data["details"] = raw_data_dict
 
-            try:
-                log_score = str(res_data.get("safety_score", 50))
-                log_reason = res_data.get("reason", "")
-                log_analysis("hover", req.url, log_score, log_reason, raw_data=json.dumps(raw_data_dict, ensure_ascii=False))
-            except Exception as db_e:
-                print("DB 로그 저장 에러:", db_e)
+            # 지연 로깅: 위험(<=40)은 즉시 기록, 안전/주의는 defer_log=True일 때 실제 표시 시점에 commit
+            should_save_now = (not req.defer_log) or (final_score <= 40)
+            res_data["deferred_log"] = not should_save_now
+            if should_save_now:
+                try:
+                    log_score = str(final_score)
+                    log_reason = res_data.get("reason", "")
+                    log_analysis("hover", req.url, log_score, log_reason, raw_data=json.dumps(raw_data_dict, ensure_ascii=False))
+                except Exception as db_e:
+                    print("DB 로그 저장 에러:", db_e)
                 
             yield json.dumps({"status": "success", "data": json.dumps(res_data, ensure_ascii=False)}) + "\n"
         except Exception as e:
@@ -431,6 +636,23 @@ async def clear_db():
             conn.execute('DELETE FROM security_logs')
             conn.execute('DELETE FROM email_logs')
         return {"status": "success", "message": "Database cleared safely."}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/api/logs/commit")
+async def commit_deferred_log(req: CommitLogRequest):
+    """호버 툴팁이 실제로 사용자에게 표시된 시점에만 로그를 확정 저장"""
+    try:
+        raw_str = (
+            req.raw_data
+            if isinstance(req.raw_data, str)
+            else json.dumps(req.raw_data, ensure_ascii=False)
+            if req.raw_data is not None
+            else None
+        )
+        log_analysis(req.action_type, req.content, str(req.status), req.reason, raw_data=raw_str)
+        return {"status": "success"}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 

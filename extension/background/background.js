@@ -8,7 +8,7 @@ importScripts('/content/api.js');
  */
 
 const DNR_RULE_ID_BASE = 10000;
-const AUTO_BLOCK_THRESHOLD = 30; // 안전도 30점 이하는 위험 사이트로 자동 차단 등록
+const AUTO_BLOCK_THRESHOLD = 40; // 안전도 40점 이하(위험 구간)는 자동 차단 등록
 const prefetchedMessageIds = new Set();
 let activePrefetchCount = 0;
 
@@ -302,6 +302,23 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     return true;
   }
 
+  if (request.action === "COMMIT_LOG") {
+    (async () => {
+      try {
+        const baseURL = await getBaseURL();
+        await fetch(`${baseURL}/api/logs/commit`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(request.payload || {})
+        });
+        sendResponse({ success: true });
+      } catch (error) {
+        sendResponse({ success: false, error: error.message });
+      }
+    })();
+    return true;
+  }
+
   if (request.action === "UNBLOCK_URL") {
     unblockUrl(request.url).then((ok) => sendResponse({ success: ok }));
     return true;
@@ -369,15 +386,20 @@ chrome.runtime.onConnect.addListener((port) => {
           autoBlocked = await registerBlockedUrl(targetUrl, score, reason);
         }
 
-        await saveLatestReport({
-          type: "url",
-          target: targetUrl,
-          safety_score: score,
-          reason,
-          actions: score <= 40 ? ["이 링크를 클릭하지 마세요.", "공식 도메인 주소를 직접 입력해 접속하세요."] : [],
-          details: data.details || {},
-          engine: "cloud-backend"
-        });
+        // defer_log 모드에서는 위험(<=40)일 때만 즉시 사이드패널 반영하고,
+        // 안전/주의는 사용자가 툴팁을 실제로 볼 때까지 유지한 시점에 클라이언트에서 SAVE_REPORT로 반영
+        const isDeferredSafeOrWarn = Boolean(payload && payload.defer_log) && score > AUTO_BLOCK_THRESHOLD;
+        if (!isDeferredSafeOrWarn) {
+          await saveLatestReport({
+            type: "url",
+            target: targetUrl,
+            safety_score: score,
+            reason,
+            actions: score <= 40 ? ["이 링크를 클릭하지 마세요.", "공식 스토어나 공식 도메인 주소를 직접 입력해 접속하세요."] : [],
+            details: data.details || {},
+            engine: "cloud-backend"
+          });
+        }
 
         if (autoBlocked) {
           parsed.auto_blocked = true;

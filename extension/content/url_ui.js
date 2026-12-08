@@ -64,7 +64,6 @@ function initUrlAnalysis() {
     }
   }
 
-  let hoverTimer;
   let tooltipHost = null;
   let tooltipShadow = null;
   let tooltipCard = null;
@@ -311,17 +310,103 @@ function initUrlAnalysis() {
     return port;
   }
 
+  const ANALYSIS_START_DELAY = 500;   // 0.5초: 조용히 백그라운드 분석 시작
+  const TOOLTIP_DISPLAY_DELAY = 1400; // 1.4초: 의도적 호버 시에만 툴팁 표시 & 로그 확정 (위험 <=40점은 즉시 표시)
+
+  let hoverTimer = null;
+  let displayTimer = null;
+  let currentHoveredLink = null;
+  let hoverSessionId = 0;
+
+  function resetHoverState({ keepTooltip = false } = {}) {
+    clearTimeout(hoverTimer);
+    clearTimeout(displayTimer);
+    hoverTimer = null;
+    displayTimer = null;
+    currentHoveredLink = null;
+    hoverSessionId += 1;
+    disconnectActiveStream();
+    if (!keepTooltip) {
+      const selectedText = window.getSelection().toString().trim();
+      if (selectedText.length === 0) removeTooltip();
+    }
+  }
+
+  function extractLinkContextText(link) {
+    const raw = (link.innerText || link.textContent || link.getAttribute("aria-label") || link.getAttribute("title") || "").trim();
+    return raw.replace(/\s+/g, " ").slice(0, 160);
+  }
+
+  function commitDeferredUrlResult(url, data) {
+    if (!data) return;
+    const score = Number(data.safety_score ?? 50);
+    const reason = data.reason || "";
+
+    if (data.deferred_log) {
+      chrome.runtime.sendMessage({
+        action: "COMMIT_LOG",
+        payload: {
+          action_type: "hover",
+          content: url,
+          status: String(score),
+          reason,
+          raw_data: data.details || {}
+        }
+      });
+    }
+
+    // 위험(<=40)은 백그라운드에서 이미 저장했으므로, 안전/주의(>40) 표시 시점에만 사이드패널 반영
+    if (score > 40) {
+      chrome.runtime.sendMessage({
+        action: "SAVE_REPORT",
+        report: {
+          type: "url",
+          target: url,
+          safety_score: score,
+          reason,
+          actions: [],
+          details: data.details || {},
+          engine: "cloud-backend"
+        }
+      });
+    }
+  }
+
   document.addEventListener("mouseover", (e) => {
     const link = e.target.closest("a");
     if (!link) return;
 
+    // 같은 <a> 내부 자식 요소 간 이동 시 재시작 방지
+    if (currentHoveredLink === link) return;
+
     const url = link.href;
     if (!url || !url.startsWith("http")) return;
 
+    resetHoverState();
+    currentHoveredLink = link;
+    const mySession = hoverSessionId;
+
     const pageX = e.pageX;
     const pageY = e.pageY;
+    const linkText = extractLinkContextText(link);
 
+    let canDisplayTooltip = false;
+    let lastProgressMsg = null;
+    let pendingResult = null;
+    let resultDisplayed = false;
+
+    const presentResult = (data, autoBlocked) => {
+      if (resultDisplayed || mySession !== hoverSessionId) return;
+      resultDisplayed = true;
+      showSafetyTooltip(pageX, pageY, data.safety_score, data.reason, {
+        autoBlocked: Boolean(autoBlocked)
+      });
+      commitDeferredUrlResult(url, data);
+    };
+
+    // 1. 0.5초 후 조용히 백그라운드 분석 시작 (이 시점에는 툴팁 표시 안 함)
     hoverTimer = setTimeout(() => {
+      if (mySession !== hoverSessionId) return;
       try {
         const domain = new URL(url).hostname;
         const brandData = checkLevenshtein(domain);
@@ -333,47 +418,77 @@ function initUrlAnalysis() {
             is_spoofed: brandData.spoofed,
             target_brand: brandData.brand,
             is_exact_match: brandData.exact_match,
-            enable_deep_scan: enableDeepScan
+            enable_deep_scan: enableDeepScan,
+            link_text: linkText,
+            page_title: (document.title || "").slice(0, 160),
+            page_url: window.location.href,
+            defer_log: true
           },
           {
             onChunk: (result) => {
+              if (mySession !== hoverSessionId) return;
+
               if (result.progress) {
-                if (showProgress) {
+                lastProgressMsg = result.progress;
+                if (canDisplayTooltip && showProgress && !resultDisplayed) {
                   showProgressTooltip(pageX, pageY, result.progress);
                 }
               } else if (result.status === "success") {
                 const data = typeof result.data === "string" ? JSON.parse(result.data) : result.data;
-                showSafetyTooltip(pageX, pageY, data.safety_score, data.reason, {
-                  autoBlocked: Boolean(result.auto_blocked)
-                });
+                const score = Number(data.safety_score ?? 50);
+
+                // 위험(<=40점)이면 지연 없이 즉시 경고 툴팁 표시 (+ DNR 자동 차단은 백그라운드에서 완료)
+                if (score <= 40 || canDisplayTooltip) {
+                  presentResult(data, result.auto_blocked);
+                } else {
+                  pendingResult = { data, autoBlocked: result.auto_blocked };
+                }
               } else if (result.status === "error") {
-                showSafetyTooltip(pageX, pageY, 50, `분석 실패: ${result.message}`);
+                if (canDisplayTooltip) {
+                  showSafetyTooltip(pageX, pageY, 50, `분석 실패: ${result.message}`);
+                }
               }
             },
             onError: () => {
-              showSafetyTooltip(pageX, pageY, 50, "서버와 통신할 수 없습니다. 서버가 켜져있는지 확인해주세요.");
+              if (mySession !== hoverSessionId) return;
+              if (canDisplayTooltip) {
+                showSafetyTooltip(pageX, pageY, 50, "서버와 통신할 수 없습니다. 서버가 켜져있는지 확인해주세요.");
+              }
             }
           }
         );
       } catch (err) {
         console.error("[Phishing Detector] 호버 분석 초기화 에러:", err);
-        showSafetyTooltip(pageX, pageY, 50, "URL 분석 요청 중 오류가 발생했습니다.");
       }
-    }, 500);
+    }, ANALYSIS_START_DELAY);
+
+    // 2. 1.4초 이상 의도적으로 머물렀을 때만 툴팁 표시 & 로그 확정
+    displayTimer = setTimeout(() => {
+      if (mySession !== hoverSessionId) return;
+      canDisplayTooltip = true;
+
+      if (pendingResult) {
+        presentResult(pendingResult.data, pendingResult.autoBlocked);
+        pendingResult = null;
+      } else if (!resultDisplayed && showProgress && lastProgressMsg) {
+        showProgressTooltip(pageX, pageY, lastProgressMsg);
+      }
+    }, TOOLTIP_DISPLAY_DELAY);
   });
 
   document.addEventListener("mouseout", (e) => {
     const link = e.target.closest("a");
     if (!link) return;
+    // 같은 <a> 내부 자식 요소로 이동한 경우는 유지
+    if (e.relatedTarget && link.contains(e.relatedTarget)) return;
 
-    clearTimeout(hoverTimer);
-    disconnectActiveStream();
-    const selectedText = window.getSelection().toString().trim();
-    if (selectedText.length === 0) removeTooltip();
+    resetHoverState();
   });
 
   document.addEventListener("mousedown", (e) => {
     if (!e.target.closest("[data-web-sheriff-tooltip]")) {
+      // 버튼/링크 클릭 시 대기 중인 호버 타이머와 일반 툴팁 즉시 취소 (클릭 방해 제거)
+      resetHoverState();
       setTimeout(() => {
         const selectedText = window.getSelection().toString().trim();
         if (selectedText.length === 0) removeTooltip();

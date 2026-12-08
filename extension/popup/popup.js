@@ -161,11 +161,24 @@ document.addEventListener('DOMContentLoaded', () => {
                         badgeText = '주의';
                     }
                 } else {
-                    const statusStr = String(log.status || '').toUpperCase();
-                    if (statusStr.includes('DANGER') || statusStr === '10' || statusStr === '20') {
+                    const statusStr = String(log.status || '').trim().toUpperCase();
+                    const numScore = Number(statusStr);
+                    if (statusStr !== '' && !Number.isNaN(numScore)) {
+                        // 툴팁·사이드 패널과 100% 동일한 점수 기준 적용 (<=40 위험, <=70 주의, >70 안전)
+                        if (numScore <= 40) {
+                            badgeClass = 'badge-danger';
+                            badgeText = `위험 · ${numScore}`;
+                        } else if (numScore <= 70) {
+                            badgeClass = 'badge-warning';
+                            badgeText = `주의 · ${numScore}`;
+                        } else {
+                            badgeClass = 'badge-safe';
+                            badgeText = `안전 · ${numScore}`;
+                        }
+                    } else if (statusStr.includes('DANGER')) {
                         badgeClass = 'badge-danger';
                         badgeText = '위험';
-                    } else if (statusStr.includes('SAFE') || statusStr === '100' || statusStr === '90') {
+                    } else if (statusStr.includes('SAFE')) {
                         badgeClass = 'badge-safe';
                         badgeText = '안전';
                     } else {
